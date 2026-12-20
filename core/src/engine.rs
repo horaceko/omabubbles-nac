@@ -54,7 +54,10 @@ impl Account {
         if self.tx.send(Command::Input { input, reply: tx }).is_err() {
             return Err(Rejected::Closed);
         }
-        rx.recv_timeout(Duration::from_secs(2)).unwrap_or(Err(Rejected::Closed))
+        // The actor acknowledges accepted inputs before starting any effect;
+        // a timeout here means the actor is stalled, not closed. The input may
+        // still be processed, so the caller must reconcile via snapshot.
+        rx.recv_timeout(Duration::from_secs(5)).unwrap_or(Err(Rejected::Timeout))
     }
 }
 

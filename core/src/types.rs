@@ -69,6 +69,7 @@ pub enum Rejected {
     UnreadableAccount,
     AttemptActive,
     RateLimited { retry_after_ms: u64 },
+    Timeout,
     Closed,
 }
 

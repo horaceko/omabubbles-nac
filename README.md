@@ -2,9 +2,9 @@
 
 SSPL-1.0 packages for omabubbles device activation:
 
-- `core/` — package `omabubbles-nac-core` 0.2.1: shared contract, setup engine,
+- `core/` — package `omabubbles-nac-core` 0.2.2: shared contract, setup engine,
   policy, hardware-code parser and staging/commit logic.
-- `reference/` — package `omabubbles-nac` 0.3.1: simulated backend for UI and
+- `reference/` — package `omabubbles-nac` 0.3.2: simulated backend for UI and
   daemon development. It never touches the network or a real account directory.
 
 The real (live) backend is private and is swapped in locally by a Cargo
