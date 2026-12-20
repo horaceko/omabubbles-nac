@@ -107,7 +107,7 @@ pub(crate) fn spawn_account<E: Effects>(
     let account = effects.inspect_account(&store);
     let effects = Arc::new(effects);
     let phase = if account == AccountState::Unreadable {
-        SetupPhase::Failed { kind: FailureKind::UnreadableAccount, message: None }
+        SetupPhase::Failed { kind: FailureKind::UnreadableAccount, message: None, retry_after_ms: None }
     } else {
         SetupPhase::Idle
     };
@@ -116,6 +116,7 @@ pub(crate) fn spawn_account<E: Effects>(
         backend,
         account,
         apple_id: None,
+        last_error: None,
         phase,
     };
     let shared = Arc::new(Mutex::new(Shared { snapshot: initial.clone() }));
@@ -131,13 +132,16 @@ pub(crate) fn spawn_account<E: Effects>(
         rx: Some(rx),
         account,
         phase: if account == AccountState::Unreadable {
-            SetupPhase::Failed { kind: FailureKind::UnreadableAccount, message: None }
+            SetupPhase::Failed { kind: FailureKind::UnreadableAccount, message: None, retry_after_ms: None }
         } else {
             SetupPhase::Idle
         },
         apple_id: None,
+        last_error: None,
         attempt: None,
         limits: Limits::new(),
+        login_step: None,
+        code_prompt: None,
     };
 
     thread::Builder::new()
@@ -154,6 +158,13 @@ pub(crate) fn spawn_account<E: Effects>(
     Ok(Account { tx, shared, watch: watch_rx })
 }
 
+#[derive(Clone, Copy)]
+enum LoginStep {
+    Credentials,
+    Code(CodeFor),
+    ChoosePhone,
+}
+
 struct Actor<E: Effects> {
     effects: Arc<E>,
     store: Store,
@@ -164,8 +175,11 @@ struct Actor<E: Effects> {
     account: AccountState,
     phase: SetupPhase,
     apple_id: Option<String>,
+    last_error: Option<FailureInfo>,
     attempt: Option<AttemptCtx>,
     limits: Limits,
+    login_step: Option<LoginStep>,
+    code_prompt: Option<CodeFor>,
 }
 
 impl<E: Effects> Actor<E> {
@@ -175,6 +189,7 @@ impl<E: Effects> Actor<E> {
             backend: self.backend,
             account: self.account,
             apple_id: self.apple_id.clone(),
+            last_error: self.last_error.clone(),
             phase: self.phase.clone(),
         };
         let snap = self.shared.lock().expect("account snapshot lock").snapshot.clone();
@@ -183,16 +198,34 @@ impl<E: Effects> Actor<E> {
 
     fn set_phase(&mut self, phase: SetupPhase) {
         self.phase = phase;
+        self.last_error = None;
+        self.publish();
+    }
+
+    fn retry_phase(&mut self, phase: SetupPhase, failure: Failure) {
+        self.phase = phase;
+        self.last_error = Some(FailureInfo {
+            kind: failure.kind,
+            message: failure.message,
+            retry_after_ms: failure.retry_after_ms,
+        });
         self.publish();
     }
 
     fn fail(&mut self, failure: Failure) {
         self.apple_id = None;
+        self.last_error = None;
+        self.login_step = None;
+        self.code_prompt = None;
         if let Some(ctx) = self.attempt.take() {
             self.effects.cleanup(&ctx);
         }
         let _ = self.store.discard_staging();
-        self.set_phase(SetupPhase::Failed { kind: failure.kind, message: failure.message });
+        self.set_phase(SetupPhase::Failed {
+            kind: failure.kind,
+            message: failure.message,
+            retry_after_ms: failure.retry_after_ms,
+        });
     }
 
     async fn run(mut self) {
@@ -228,7 +261,9 @@ impl<E: Effects> Actor<E> {
                         let _ = reply.send(Ok(()));
                     }
                     Err(_) => {
-                        self.fail(Failure::new(FailureKind::BadHardwareCode));
+                        // A mistyped hardware code is an input error: keep the
+                        // attempt and let the user type it again.
+                        self.retry_phase(SetupPhase::AwaitingHardware, Failure::new(FailureKind::BadHardwareCode));
                         let _ = reply.send(Ok(()));
                     }
                 }
@@ -243,6 +278,8 @@ impl<E: Effects> Actor<E> {
                     return;
                 }
                 self.apple_id = Some(apple_id.clone());
+                self.login_step = Some(LoginStep::Credentials);
+                self.code_prompt = None;
                 self.set_phase(SetupPhase::Working(Working::SigningIn));
                 let _ = reply.send(Ok(()));
                 let ctx = self.attempt.clone().expect("attempt context");
@@ -262,6 +299,7 @@ impl<E: Effects> Actor<E> {
                     let _ = reply.send(Err(r));
                     return;
                 }
+                self.login_step = Some(LoginStep::Code(phase));
                 self.set_phase(SetupPhase::Working(Working::SendingCode));
                 let _ = reply.send(Ok(()));
                 let ctx = self.attempt.clone().expect("attempt context");
@@ -274,6 +312,7 @@ impl<E: Effects> Actor<E> {
                     let _ = reply.send(Err(Rejected::WrongPhase { current: self.phase.clone() }));
                     return;
                 }
+                self.login_step = Some(LoginStep::ChoosePhone);
                 self.set_phase(SetupPhase::Working(Working::SendingCode));
                 let _ = reply.send(Ok(()));
                 let ctx = self.attempt.clone().expect("attempt context");
@@ -321,6 +360,9 @@ impl<E: Effects> Actor<E> {
             }
         }
         self.apple_id = None;
+        self.last_error = None;
+        self.login_step = None;
+        self.code_prompt = None;
         // Clean up any previous failed attempt before beginning a new one.
         if let Some(ctx) = self.attempt.take() {
             self.effects.cleanup(&ctx);
@@ -329,13 +371,18 @@ impl<E: Effects> Actor<E> {
             self.set_phase(SetupPhase::Failed {
                 kind: FailureKind::Storage,
                 message: Some(e.to_string()),
+                retry_after_ms: None,
             });
             return Ok(());
         }
         let ctx = AttemptCtx::new(self.store.data_dir().to_path_buf(), self.store.staging(), mode);
         if let Err(failure) = self.effects.prepare(&ctx) {
             let _ = self.store.discard_staging();
-            self.set_phase(SetupPhase::Failed { kind: failure.kind, message: failure.message });
+            self.set_phase(SetupPhase::Failed {
+                kind: failure.kind,
+                message: failure.message,
+                retry_after_ms: failure.retry_after_ms,
+            });
             return Ok(());
         }
         self.attempt = Some(ctx);
@@ -356,6 +403,9 @@ impl<E: Effects> Actor<E> {
         }
         let _ = self.store.discard_staging();
         self.apple_id = None;
+        self.last_error = None;
+        self.login_step = None;
+        self.code_prompt = None;
         self.set_phase(SetupPhase::Idle);
         Ok(())
     }
@@ -406,6 +456,9 @@ impl<E: Effects> Actor<E> {
         }
         let _ = self.store.discard_staging();
         self.apple_id = None;
+        self.last_error = None;
+        self.login_step = None;
+        self.code_prompt = None;
         self.set_phase(SetupPhase::Idle);
     }
 
@@ -416,15 +469,58 @@ impl<E: Effects> Actor<E> {
         let end = self.await_effect(Box::pin(fut)).await;
         match end {
             EffectEnd::Cancelled => {}
-            EffectEnd::Failed(f) => self.fail(f),
+            EffectEnd::Failed(f) => self.login_failed(f),
             EffectEnd::Done(outcome) => match outcome {
-                LoginOutcome::DeviceCode => self.set_phase(SetupPhase::AwaitingDeviceCode),
-                LoginOutcome::SmsCode => self.set_phase(SetupPhase::AwaitingSmsCode),
+                LoginOutcome::DeviceCode => {
+                    self.code_prompt = Some(CodeFor::Device);
+                    self.login_step = None;
+                    self.set_phase(SetupPhase::AwaitingDeviceCode);
+                }
+                LoginOutcome::SmsCode => {
+                    self.code_prompt = Some(CodeFor::Sms);
+                    self.login_step = None;
+                    self.set_phase(SetupPhase::AwaitingSmsCode);
+                }
                 LoginOutcome::SmsChoice(phones) => {
+                    self.code_prompt = None;
+                    self.login_step = None;
                     self.set_phase(SetupPhase::AwaitingPhoneChoice { phones })
                 }
-                LoginOutcome::Done => self.run_register().await,
+                LoginOutcome::Done => {
+                    self.login_step = None;
+                    self.code_prompt = None;
+                    self.run_register().await;
+                }
             },
+        }
+    }
+
+    fn login_failed(&mut self, failure: Failure) {
+        match self.login_step {
+            Some(LoginStep::Credentials) if failure.kind == FailureKind::BadCredentials => {
+                // Typed credentials can be corrected in place. Drop any
+                // partial session and reset staging; keep the parsed hardware
+                // identity and the attempt so the user only retypes the
+                // credentials.
+                if let Some(ctx) = self.attempt.as_ref() {
+                    self.effects.cleanup(ctx);
+                    let _ = self.store.begin(ctx.mode);
+                }
+                self.login_step = None;
+                self.retry_phase(SetupPhase::AwaitingCredentials, failure);
+            }
+            Some(LoginStep::Code(prompt))
+                if matches!(failure.kind, FailureKind::BadCode | FailureKind::BadCredentials) =>
+            {
+                // Keep the live session alive; the user retypes the code.
+                self.login_step = None;
+                let phase = match prompt {
+                    CodeFor::Device => SetupPhase::AwaitingDeviceCode,
+                    CodeFor::Sms => SetupPhase::AwaitingSmsCode,
+                };
+                self.retry_phase(phase, failure);
+            }
+            _ => self.fail(failure),
         }
     }
 
@@ -452,6 +548,7 @@ impl<E: Effects> Actor<E> {
                         self.set_phase(SetupPhase::Failed {
                             kind: FailureKind::Storage,
                             message: Some(e.to_string()),
+                            retry_after_ms: None,
                         });
                     }
                 }

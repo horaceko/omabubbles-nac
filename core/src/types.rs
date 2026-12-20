@@ -122,6 +122,13 @@ pub enum FailureKind {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FailureInfo {
+    pub kind: FailureKind,
+    pub message: Option<String>,
+    pub retry_after_ms: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SetupPhase {
     Idle,
     AwaitingHardware,
@@ -131,7 +138,7 @@ pub enum SetupPhase {
     AwaitingPhoneChoice { phones: Vec<PhoneOption> },
     AwaitingSmsCode,
     Completed,
-    Failed { kind: FailureKind, message: Option<String> },
+    Failed { kind: FailureKind, message: Option<String>, retry_after_ms: Option<u64> },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -140,6 +147,7 @@ pub struct AccountSnapshot {
     pub backend: BackendKind,
     pub account: AccountState,
     pub apple_id: Option<String>,
+    pub last_error: Option<FailureInfo>,
     pub phase: SetupPhase,
 }
 
@@ -186,14 +194,19 @@ impl std::error::Error for ValidationError {}
 pub struct Failure {
     pub kind: FailureKind,
     pub message: Option<String>,
+    pub retry_after_ms: Option<u64>,
 }
 
 impl Failure {
     pub fn new(kind: FailureKind) -> Self {
-        Self { kind, message: None }
+        Self { kind, message: None, retry_after_ms: None }
     }
 
     pub fn with_message(kind: FailureKind, message: impl Into<String>) -> Self {
-        Self { kind, message: Some(message.into()) }
+        Self { kind, message: Some(message.into()), retry_after_ms: None }
+    }
+
+    pub fn retry_after(kind: FailureKind, message: impl Into<String>, retry_after_ms: u64) -> Self {
+        Self { kind, message: Some(message.into()), retry_after_ms: Some(retry_after_ms) }
     }
 }

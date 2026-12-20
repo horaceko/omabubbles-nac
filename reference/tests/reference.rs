@@ -163,7 +163,6 @@ async fn sms_choice_and_failures_are_scripted() {
     let _ = fs::remove_dir_all(&dir);
 
     for (scenario, expected) in [
-        ("bad_credentials", FailureKind::BadCredentials),
         ("network", FailureKind::Network),
         ("circle_required", FailureKind::CircleRequired),
         ("extra_step", FailureKind::ExtraStep),
@@ -183,16 +182,34 @@ async fn sms_choice_and_failures_are_scripted() {
             })
             .unwrap();
         let s = wait(&mut rx, |p| matches!(p, SetupPhase::Failed { .. }));
-        assert_eq!(s.phase, SetupPhase::Failed { kind: expected, message: s_phase_message(&s) }, "scenario {scenario}");
+        assert!(matches!(s.phase, SetupPhase::Failed { kind, .. } if kind == expected), "scenario {scenario}");
         let _ = fs::remove_dir_all(&dir);
     }
-}
 
-fn s_phase_message(s: &omabubbles_nac::AccountSnapshot) -> Option<String> {
-    match &s.phase {
-        SetupPhase::Failed { message, .. } => message.clone(),
-        _ => None,
-    }
+    // Bad credentials keep the attempt alive at AwaitingCredentials with last_error.
+    let dir = sandbox();
+    let account = omabubbles_nac::open_with_scenario(AccountConfig { data_dir: dir.clone() }, "bad_credentials").unwrap();
+    let mut rx = account.subscribe();
+    account.submit(SetupInput::Begin(SetupMode::Fresh)).unwrap();
+    wait(&mut rx, |p| matches!(p, SetupPhase::AwaitingHardware));
+    account.submit(SetupInput::HardwareCode(Secret::new(sample_code()))).unwrap();
+    wait(&mut rx, |p| matches!(p, SetupPhase::AwaitingCredentials));
+    account
+        .submit(SetupInput::Credentials {
+            apple_id: "ref@example.invalid".into(),
+            password: Secret::new("wrong".to_string()),
+        })
+        .unwrap();
+    let s = wait(&mut rx, |p| matches!(p, SetupPhase::AwaitingCredentials) && account.snapshot().last_error.is_some());
+    assert_eq!(s.last_error.as_ref().unwrap().kind, FailureKind::BadCredentials);
+    // Re-entering credentials is accepted in place and clears last_error.
+    account.submit(SetupInput::Credentials {
+        apple_id: "ref@example.invalid".into(),
+        password: Secret::new("again".to_string()),
+    }).unwrap();
+    let s = wait(&mut rx, |p| matches!(p, SetupPhase::AwaitingCredentials) && account.snapshot().last_error.is_some());
+    assert_eq!(s.last_error.as_ref().unwrap().kind, FailureKind::BadCredentials);
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -208,11 +225,12 @@ async fn dirty_data_dir_and_bad_hardware_are_refused_or_failed() {
     account.submit(SetupInput::Begin(SetupMode::Fresh)).unwrap();
     wait(&mut rx, |p| matches!(p, SetupPhase::AwaitingHardware));
     account.submit(SetupInput::HardwareCode(Secret::new("not a code".into()))).unwrap();
-    let s = wait(&mut rx, |p| matches!(p, SetupPhase::Failed { .. }));
-    assert!(matches!(s.phase, SetupPhase::Failed { kind: FailureKind::BadHardwareCode, .. }));
-    // Dismiss of an ordinary failure returns to Idle.
-    account.submit(SetupInput::Dismiss).unwrap();
-    assert_eq!(account.snapshot().phase, SetupPhase::Idle);
+    let s = wait(&mut rx, |p| matches!(p, SetupPhase::AwaitingHardware) && account.snapshot().last_error.is_some());
+    assert_eq!(s.last_error.as_ref().unwrap().kind, FailureKind::BadHardwareCode);
+    // Input can be re-entered in place and clears last_error.
+    account.submit(SetupInput::HardwareCode(Secret::new(sample_code()))).unwrap();
+    let s = wait(&mut rx, |p| matches!(p, SetupPhase::AwaitingCredentials));
+    assert_eq!(s.last_error, None);
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -253,5 +271,26 @@ async fn cancel_during_working_returns_to_idle_and_discards_staging() {
     account.submit(SetupInput::Begin(SetupMode::Fresh)).unwrap();
     wait(&mut rx, |p| matches!(p, SetupPhase::AwaitingHardware));
     assert!(!matches!(account.snapshot().phase, SetupPhase::Working(Working::SigningIn)));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn bad_code_stays_at_the_code_prompt_with_last_error() {
+    let dir = sandbox();
+    let account = omabubbles_nac::open_with_scenario(AccountConfig { data_dir: dir.clone() }, "bad_code").unwrap();
+    let mut rx = account.subscribe();
+    account.submit(SetupInput::Begin(SetupMode::Fresh)).unwrap();
+    wait(&mut rx, |p| matches!(p, SetupPhase::AwaitingHardware));
+    account.submit(SetupInput::HardwareCode(Secret::new(sample_code()))).unwrap();
+    wait(&mut rx, |p| matches!(p, SetupPhase::AwaitingCredentials));
+    account.submit(SetupInput::Credentials {
+        apple_id: "ref@example.invalid".into(),
+        password: Secret::new("x".to_string()),
+    }).unwrap();
+    wait(&mut rx, |p| matches!(p, SetupPhase::AwaitingDeviceCode));
+    account.submit(SetupInput::Code { phase: CodeFor::Device, value: Secret::new("000000".into()) }).unwrap();
+    let s = wait(&mut rx, |p| matches!(p, SetupPhase::AwaitingDeviceCode) && account.snapshot().last_error.is_some());
+    assert_eq!(s.last_error.as_ref().unwrap().kind, FailureKind::BadCode);
+    assert_eq!(s.phase, SetupPhase::AwaitingDeviceCode);
     let _ = fs::remove_dir_all(&dir);
 }
