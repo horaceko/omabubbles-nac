@@ -1,0 +1,16 @@
+[package]
+name = "omabubbles-nac-core"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Shared contract, setup engine and staging/commit logic for omabubbles device activation"
+
+[lib]
+name = "omabubbles_nac_core"
+path = "src/lib.rs"
+
+[dependencies]
+async-trait = "0.1"
+tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
+zeroize = "1"

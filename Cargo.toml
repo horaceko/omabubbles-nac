@@ -1,0 +1,8 @@
+[workspace]
+resolver = "2"
+members = ["core", "reference"]
+
+[workspace.package]
+edition = "2021"
+license = "SSPL-1.0"
+publish = false
