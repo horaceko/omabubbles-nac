@@ -15,7 +15,7 @@ dependencies = [
 
 [[package]]
 name = "omabubbles-nac"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "async-trait",
  "omabubbles-nac-core",
@@ -24,7 +24,7 @@ dependencies = [
 
 [[package]]
 name = "omabubbles-nac-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "tokio",
