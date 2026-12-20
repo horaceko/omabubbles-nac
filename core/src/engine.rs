@@ -4,7 +4,8 @@ use std::pin::Pin;
 use std::sync::mpsc as std_mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::path::PathBuf;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::{mpsc, watch};
 
@@ -63,34 +64,83 @@ enum Counted {
 }
 
 struct Limits {
-    credentials: VecDeque<Instant>,
-    codes: VecDeque<Instant>,
+    path: PathBuf,
+    credentials: VecDeque<u64>,
+    codes: VecDeque<u64>,
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64
 }
 
 impl Limits {
-    fn new() -> Self {
-        Self { credentials: VecDeque::new(), codes: VecDeque::new() }
+    fn new(path: PathBuf) -> Self {
+        let mut limits = Self { path, credentials: VecDeque::new(), codes: VecDeque::new() };
+        limits.load();
+        limits
+    }
+
+    fn load(&mut self) {
+        let Ok(text) = std::fs::read_to_string(&self.path) else { return };
+        for line in text.lines() {
+            let mut parts = line.split_whitespace();
+            let Some(kind) = parts.next() else { continue };
+            let Some(ts) = parts.next().and_then(|v| v.parse::<u64>().ok()) else { continue };
+            match kind {
+                "credentials" => self.credentials.push_back(ts),
+                "codes" => self.codes.push_back(ts),
+                _ => {}
+            }
+        }
+        self.prune(now_ms());
+    }
+
+    fn prune(&mut self, now: u64) {
+        let window_ms = 600_000u64;
+        for queue in [&mut self.credentials, &mut self.codes] {
+            while let Some(front) = queue.front() {
+                if now.saturating_sub(*front) >= window_ms {
+                    queue.pop_front();
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+
+    fn persist(&self) {
+        if let Some(parent) = self.path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+            let _ = crate::store::set_dir_mode(parent);
+        }
+        let mut out = String::new();
+        for ts in &self.credentials {
+            out.push_str(&format!("credentials {ts}\n"));
+        }
+        for ts in &self.codes {
+            out.push_str(&format!("codes {ts}\n"));
+        }
+        let tmp = self.path.with_extension("tmp");
+        if std::fs::write(&tmp, out).is_ok() {
+            let _ = crate::store::set_file_mode(&tmp);
+            let _ = std::fs::rename(&tmp, &self.path);
+        }
     }
 
     fn check(&mut self, which: Counted) -> Result<(), Rejected> {
-        let now = Instant::now();
-        let window = Duration::from_secs(600);
+        let now = now_ms();
+        self.prune(now);
+        let window_ms = 600_000u64;
         let (queue, max) = match which {
             Counted::Credentials => (&mut self.credentials, 3),
             Counted::Code => (&mut self.codes, 5),
         };
-        while let Some(front) = queue.front() {
-            if now.duration_since(*front) >= window {
-                queue.pop_front();
-            } else {
-                break;
-            }
-        }
         if queue.len() >= max {
-            let wait = window.saturating_sub(now.duration_since(*queue.front().unwrap()));
-            return Err(Rejected::RateLimited { retry_after_ms: wait.as_millis() as u64 });
+            let wait = window_ms.saturating_sub(now.saturating_sub(*queue.front().unwrap()));
+            return Err(Rejected::RateLimited { retry_after_ms: wait });
         }
         queue.push_back(now);
+        self.persist();
         Ok(())
     }
 }
@@ -104,6 +154,7 @@ pub(crate) fn spawn_account<E: Effects>(
         return Err(OpenError::InvalidDataDir);
     }
     let store = Store::new(config.data_dir.clone()).map_err(|e| OpenError::Storage(e.to_string()))?;
+    let limits_path = store.limits_path();
     let account = effects.inspect_account(&store);
     let effects = Arc::new(effects);
     let phase = if account == AccountState::Unreadable {
@@ -139,7 +190,7 @@ pub(crate) fn spawn_account<E: Effects>(
         apple_id: None,
         last_error: None,
         attempt: None,
-        limits: Limits::new(),
+        limits: Limits::new(limits_path),
         login_step: None,
         code_prompt: None,
     };

@@ -54,6 +54,11 @@ impl Store {
         self.private().join(JOURNAL)
     }
 
+    /// Crate-private persisted rate-limit counters (survive Account::open).
+    pub fn limits_path(&self) -> PathBuf {
+        self.private().join("limits")
+    }
+
     pub fn signed_account_state(&self) -> AccountState {
         self.account_state()
     }

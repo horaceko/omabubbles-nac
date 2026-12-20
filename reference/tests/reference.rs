@@ -294,3 +294,67 @@ async fn bad_code_stays_at_the_code_prompt_with_last_error() {
     assert_eq!(s.phase, SetupPhase::AwaitingDeviceCode);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn slow_working_cancel_publishes_idle_before_submit_returns() {
+    let dir = sandbox();
+    let account = omabubbles_nac::open_with_scenario(AccountConfig { data_dir: dir.clone() }, "slow").unwrap();
+    let mut rx = account.subscribe();
+    account.submit(SetupInput::Begin(SetupMode::Fresh)).unwrap();
+    wait(&mut rx, |p| matches!(p, SetupPhase::AwaitingHardware));
+    account.submit(SetupInput::HardwareCode(Secret::new(sample_code()))).unwrap();
+    wait(&mut rx, |p| matches!(p, SetupPhase::AwaitingCredentials));
+    account
+        .submit(SetupInput::Credentials {
+            apple_id: "ref@example.invalid".into(),
+            password: Secret::new("x".to_string()),
+        })
+        .unwrap();
+    wait(&mut rx, |p| matches!(p, SetupPhase::Working(Working::SigningIn)));
+    account.submit(SetupInput::Cancel).unwrap();
+    // The actor publishes Idle before it sends the submit reply.
+    assert_eq!(account.snapshot().phase, SetupPhase::Idle);
+    assert!(!dir.join(".omabubbles-nac/staging").exists());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn credential_limit_persists_across_account_reopen() {
+    let dir = sandbox();
+    for _ in 0..3 {
+        let account = omabubbles_nac::open_with_scenario(AccountConfig { data_dir: dir.clone() }, "bad_credentials").unwrap();
+        let mut rx = account.subscribe();
+        account.submit(SetupInput::Begin(SetupMode::Fresh)).unwrap();
+        wait(&mut rx, |p| matches!(p, SetupPhase::AwaitingHardware));
+        account.submit(SetupInput::HardwareCode(Secret::new(sample_code()))).unwrap();
+        wait(&mut rx, |p| matches!(p, SetupPhase::AwaitingCredentials));
+        account
+            .submit(SetupInput::Credentials {
+                apple_id: "ref@example.invalid".into(),
+                password: Secret::new("wrong".to_string()),
+            })
+            .unwrap();
+        wait(&mut rx, |p| matches!(p, SetupPhase::AwaitingCredentials) && account.snapshot().last_error.is_some());
+        account.submit(SetupInput::Cancel).unwrap();
+        assert_eq!(account.snapshot().phase, SetupPhase::Idle);
+    }
+    // Reopen the data dir (as the daemon re-exec would): the fourth
+    // credentials submission is refused with the remaining wait.
+    let account = omabubbles_nac::open_with_scenario(AccountConfig { data_dir: dir.clone() }, "happy").unwrap();
+    let mut rx = account.subscribe();
+    account.submit(SetupInput::Begin(SetupMode::Fresh)).unwrap();
+    wait(&mut rx, |p| matches!(p, SetupPhase::AwaitingHardware));
+    account.submit(SetupInput::HardwareCode(Secret::new(sample_code()))).unwrap();
+    wait(&mut rx, |p| matches!(p, SetupPhase::AwaitingCredentials));
+    let err = account
+        .submit(SetupInput::Credentials {
+            apple_id: "ref@example.invalid".into(),
+            password: Secret::new("x".to_string()),
+        })
+        .unwrap_err();
+    match err {
+        Rejected::RateLimited { retry_after_ms } => assert!(retry_after_ms > 0),
+        other => panic!("expected RateLimited, got {other:?}"),
+    }
+    let _ = fs::remove_dir_all(&dir);
+}

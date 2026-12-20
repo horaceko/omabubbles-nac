@@ -6,6 +6,7 @@
 
 use std::fs;
 use std::path::Path;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use omabubbles_nac_core::store::{set_dir_mode, set_file_mode, Store};
@@ -57,6 +58,7 @@ enum Scenario {
     SmsUnavailable,
     RegistrationRefused,
     Internal,
+    Slow,
 }
 
 impl Scenario {
@@ -71,6 +73,7 @@ impl Scenario {
             "sms_unavailable" => Self::SmsUnavailable,
             "registration_refused" => Self::RegistrationRefused,
             "internal" => Self::Internal,
+            "slow" => Self::Slow,
             _ => Self::Happy,
         }
     }
@@ -95,8 +98,15 @@ impl Effects for ReferenceEffects {
         if ctx.is_cancelled() {
             return Ok(LoginOutcome::DeviceCode);
         }
+        if self.scenario == Scenario::Slow {
+            // Holds the effect in Working until the engine cancels/drops it.
+            while !ctx.is_cancelled() {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            return Ok(LoginOutcome::DeviceCode);
+        }
         match self.scenario {
-            Scenario::Happy | Scenario::BadCode | Scenario::RegistrationRefused => {
+            Scenario::Happy | Scenario::BadCode | Scenario::RegistrationRefused | Scenario::Slow => {
                 Ok(LoginOutcome::DeviceCode)
             }
             Scenario::SmsChoice => Ok(LoginOutcome::SmsChoice(vec![
